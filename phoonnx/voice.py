@@ -33,12 +33,13 @@ from scriptconv.frontend import FrontendConfig, Stages, TextFrontend
 
 from phoonnx.alignment import UNSET, alignment_model_path, ensure_alignment_session
 from phoonnx.audio import write_wav
-from phoonnx.config import VoiceConfig, SynthesisConfig, SpeakerReference, Alphabet, PhonemeType, _voice_phonemizer, \
+from phoonnx.config import VoiceConfig, SynthesisConfig, SpeakerReference, Alphabet, Engine, PhonemeType, _voice_phonemizer, \
     check_lang_supported, get_text_casing, spoken_lang_id, voice_frontend, without_normalizer
 from scriptconv.graph import DEFAULT_GRAPH
 from phoonnx.engines import detect_engine, get_adapter, list_engines
 from phoonnx.engines.vits import VitsAdapter
 from phoonnx.engines.vits_streaming import VitsStreamingAdapter
+from phoonnx.engines.xvits import XVitsAdapter
 from phoonnx.encoders import SIDE_STREAMS, Encoder, SymbolEncoder, Utterance, stages_of
 from phoonnx.engines.base import (
     AdapterSynthesisRequest,
@@ -109,6 +110,30 @@ def _gap(match: "re.Match[str]") -> str:
         return ""
     widest = max(spaces, key=lambda space: space.count("\n"))
     return widest if "\n" in widest else " "
+
+
+_LINE_END = re.compile(r"(\w)([)\"'”’»]*)([^\S\n]*)\n(\s*)(?=(\S))")
+_WRAPPED_LINE = 50
+"""A line of this many characters or more can be a line that an editor or an e-mail wrapped."""
+
+
+def pause_at_line_breaks(text: str) -> str:
+    """End each line that has no mark at its end, so that a list or a title is not read in one breath.
+
+    ``Milk\\nEggs`` becomes ``Milk.\\nEggs``. A line takes a full stop, or a comma when it ends in a digit, because
+    ``1.`` is an ordinal in German, or when the next line starts in lower case, as in ``milk\\neggs``. A line of
+    ``_WRAPPED_LINE`` characters or more before a single line break can be wrapped prose, and it stays as it is, as
+    does a line whose last letter belongs to a script with no case, such as Chinese, whose marks are not these."""
+    def ended(match: "re.Match[str]") -> str:
+        last, closing, spaces, blank, following = match.groups()
+        line = match.start() - (text.rfind("\n", 0, match.start()) + 1)
+        paragraph = "\n" in blank
+        if not (last.isdigit() or last.lower() != last.upper()) or line >= _WRAPPED_LINE and not paragraph:
+            return match[0]
+        mark = "," if last.isdigit() or following.islower() and not paragraph else "."
+        return f"{last}{closing}{mark}{spaces}\n{blank}"
+
+    return _LINE_END.sub(ended, text)
 
 
 def _write_wav(path: str, audio: np.ndarray, sample_rate: int) -> str:
@@ -690,6 +715,11 @@ class TTSVoice:
             raise VoiceLoadError(f"No voice config at {config_path}; pass config_path to TTSVoice.load")
         with open(config_path, "r", encoding="utf-8") as config_file:
             config_dict = json.load(config_file)
+        # an x-vits config names the word readings of its voice, a file in its own folder
+        if (config_dict.get("pronunciation") and not config_dict.get("phonemizer_model")
+                and config_dict.get("phoneme_type") == PhonemeType.ORTHOGRAPHY2IPA.value):
+            config_dict["phonemizer_model"] = os.path.join(
+                os.path.dirname(os.path.abspath(config_path)), config_dict["pronunciation"])
 
         vocab_dict = {}
         tokenizer_dict = {}
@@ -729,6 +759,8 @@ class TTSVoice:
                 lang_code=lang_code,
                 phonemizer_lang=phonemizer_lang,
                 phoneme_type=phoneme_type_str,
+                # an x-vits voice has a Piper config that names no engine
+                engine=Engine.XVITS if isinstance(adapter, XVitsAdapter) else None,
                 engine_params=engine_params,
             )
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -1034,7 +1066,7 @@ class TTSVoice:
 
         src_alphabet = config.input_alphabet if config.input_alphabet is not None else Alphabet.GRAPHEMES
         if src_alphabet == Alphabet.GRAPHEMES:
-            spoken = self._inline_blocks(spoken, self.config.alphabet)
+            spoken = self._inline_blocks(pause_at_line_breaks(spoken), self.config.alphabet)
             if self.adapter.READS_TEXT is True:
                 yield from self.adapter.read_text(spoken, self, config, stages_of(config))
             else:
@@ -1401,16 +1433,21 @@ class TTSVoice:
     def _level(self, audio: np.ndarray, syn_config: SynthesisConfig) -> np.ndarray:
         """The engine's *audio* levelled, scaled by ``syn_config.audio.volume`` and clipped to [-1, 1].
 
+        The adapter's ``output_gain`` for the parameters of the call also scales it.
+
         Raises :class:`NonFiniteAudioError` when the engine returned NaN or inf, which
         the int16 cast would write as silence.
         """
         if not np.isfinite(audio).all():
             raise NonFiniteAudioError(self.model_path or "<voice>")
         audio = level_audio(audio, syn_config, self.config.sample_rate)
-        if syn_config.audio.volume == 1.0:
+        volume = syn_config.audio.volume
+        if isinstance(self.adapter, BaseOnnxAdapter):
+            volume *= self.adapter.output_gain({**self.config.engine_params, **syn_config.extra})
+        if volume == 1.0:
             return np.clip(audio, -1.0, 1.0).astype(np.float32, copy=False)
         # A new array, so the clip writes into it. asarray: a 0-d audio times a float is a scalar.
-        scaled = np.asarray(audio * syn_config.audio.volume)
+        scaled = np.asarray(audio * volume)
         np.clip(scaled, -1.0, 1.0, out=scaled)
         return scaled.astype(np.float32, copy=False)
 
