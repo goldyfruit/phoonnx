@@ -139,7 +139,7 @@ def pause_at_line_breaks(text: str) -> str:
     return _LINE_END.sub(ended, text)
 
 
-_LEADING_MARK = re.compile(r"\s*[.,;:!?…]+(?=\s)")
+_LEADING_MARK = re.compile(r"\s*[.,;:!?…]+(?=\s|$)")
 _BREATH_ROOM_S = 0.55
 """A shorter pause has no room for a breath."""
 _BREATH_AFTER_S = 3.0
@@ -195,10 +195,12 @@ class _Join:
     shared: bool = False
     stop: float = 0.0
     """The silence that the words before ask for. What is owed is the part that the last chunk did not have."""
+    aside: Optional[float] = None
+    """What :attr:`stop` is instead when the words of the next piece go on with the sentence."""
 
     def follows(self, trailing: float) -> None:
         """Start again after a chunk that ends with *trailing* seconds of silence."""
-        self.owed, self.trailing, self.stop = 0.0, trailing, 0.0
+        self.owed, self.trailing, self.stop, self.aside = 0.0, trailing, 0.0, None
 
     def resized(self, trailing: float) -> None:
         """Owe the same stop after the last chunk was stretched and ends with *trailing* seconds of silence."""
@@ -210,8 +212,14 @@ class _Join:
 
     def at_least(self, milliseconds: float) -> None:
         """Owe a silence of *milliseconds* or more."""
+        self.aside = None
         self.stop = max(self.stop, milliseconds / 1000)
         self.owed = max(self.owed, milliseconds / 1000 - self.trailing)
+
+    def runs_on(self) -> None:
+        """Owe only the silence of an aside, or less when some of it is there already: the sentence goes on."""
+        if self.aside is not None:
+            self.stop, self.owed = self.aside, min(self.owed, max(0.0, self.aside - self.trailing))
 
 
 def _changed(counts: np.ndarray, scale: float, changes: Sequence[Tuple[int, int]], owners: Sequence[int]) -> np.ndarray:
@@ -239,12 +247,16 @@ def _is_known(utterance: Utterance) -> bool:
     return bool(utterance.text or utterance.symbols)
 
 
-def _stop_ms(audio: np.ndarray, rate: int, kind: str, pauses: Pauses, following: str = "") -> float:
+def _runs_on(following: Optional[str]) -> bool:
+    """Whether the sentence goes on with *following*, the words after a question or an exclamation in it."""
+    return next((char for char in following or "" if char.isalnum()), "").islower()
+
+
+def _stop_ms(audio: np.ndarray, rate: int, kind: str, pauses: Pauses, following: Optional[str] = None) -> float:
     """The milliseconds of silence after a sentence with the mark *kind*, when *following* is what is said next.
 
     In "Who is there?" asked the wolf, the sentence goes on: its mark is an ``aside``, as inside one utterance."""
-    first = next((char for char in following if char.isalnum()), "")
-    if kind in ("question", "exclamation") and first.islower():
+    if kind in ("question", "exclamation") and _runs_on(following):
         kind = "aside"
     return between(audio, rate, kind, pauses) * 1000 / rate
 
@@ -534,11 +546,6 @@ class TTSVoice:
     phonetic_spellings: Optional[PhoneticSpellings] = None
     phonemizer: Optional[BasePhonemizer] = None
     adapter: Optional[BaseOnnxAdapter] = None
-    # Mend the words and liaisons that eSpeak misreads in French and English (scriptconv's
-    # ``espeak_corrections``). Off, an eSpeak voice gets the phonemes of eSpeak, as in training.
-    # A voice of another phonemizer never reads it.
-    correct_readings: bool = False
-
     # Super-resolution engines by model name; the lock makes concurrent first requests load once.
     _sr_engines: Dict[str, Any] = field(default_factory=dict, init=False, repr=False)
     _sr_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False,
@@ -556,6 +563,10 @@ class TTSVoice:
     # ``None`` for voices constructed directly from a session (e.g. tests),
     # which simply skip the on-demand-surgery path.
     model_path: Optional[str] = None
+    # Mend the words and liaisons that eSpeak misreads in French and English (scriptconv's
+    # ``espeak_corrections``). Off, an eSpeak voice gets the phonemes of eSpeak, as in training.
+    # A voice of another phonemizer never reads it.
+    correct_readings: bool = False
     # Cache for the on-demand alignment-surgery outcome: unset (sentinel
     # object, distinguishable from a real ``None`` "surgery ran and failed"
     # result) until the first ``include_alignments=True`` call actually needs
@@ -1408,6 +1419,8 @@ class TTSVoice:
         if pauses.pace != 1.0:
             length = config.length_scale if config.length_scale is not None else self._voice_length_scale()
             config = replace(config, length_scale=length / pauses.pace)
+        if _runs_on(text):
+            join.runs_on()
         lead = _LEADING_MARK.match(text)
         if lead:  # "<emphasis>oui</emphasis>, puis": the mark belongs to the words before it
             for kind in marks_of(lead[0] + " "):
@@ -1433,6 +1446,8 @@ class TTSVoice:
                 ended = (audio, rate, kind) if kind else None
             if ended:
                 join.at_least(_stop_ms(*ended, pauses))
+                if kind in ("question", "exclamation") and not passage.after:
+                    join.aside = between(audio, rate, "aside", pauses) / rate
             if passage.after:
                 # A blank line after "langage :" sets the words apart, and the sentence goes on.
                 join.at_least(getattr(pauses, passage.after if kind in SENTENCE_ENDS else "line"))
