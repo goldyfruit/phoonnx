@@ -63,7 +63,7 @@ _MAX_RANGE = 2.0
 _BREATH_EVERY = {"x-low": 5, "low": 4, "medium": 3, "default": 3, "high": 2, "x-high": 1}
 _BREATH_MS = {"x-short": 150, "short": 250, "medium": 350, "default": 350, "long": 500, "x-long": 700}
 # `<amazon:domain name>`: the way of reading that fits it, a style of phoonnx.pauses.
-_READINGS = {"long-form": "story", "story": "story", "conversational": "natural", "news": "natural"}
+_READINGS = {"long-form": "story", "story": "story", "conversational": "natural"}
 _BLANK_LINE = re.compile(r"\n[^\S\n]*\n\s*")
 # Tags only SSML has. <p>, <s>, <sub>, <audio> and <mark> are HTML's too, and
 # an answer about HTML ("a paragraph goes between <p> and </p>") is words:
@@ -650,7 +650,10 @@ class _Reader:
             self.sound("breath", ms, _volume(element.get("volume"), 1.0))
         elif tag == "amazon:domain":
             name = (element.get("name") or "").strip().lower()
-            self.styled(element, replace(self.style, reading=_READINGS.get(name, self.style.reading)))
+            if name in _READINGS:
+                self.styled(element, replace(self.style, reading=_READINGS[name]))
+            else:
+                self.read(element)
         else:
             # speak, audio (an <audio src> is not fetched: its fallback text is read), w, token,
             # lookup, seq, par, amazon:emotion and anything unknown: the words.

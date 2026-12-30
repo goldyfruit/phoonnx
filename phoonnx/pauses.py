@@ -94,26 +94,44 @@ def pauses_for(setting: Union[None, bool, str, Mapping, Pauses], text: str = "")
 
 @dataclass(frozen=True)
 class Passage:
-    """Some text to read in one go, and the kind of break after it: ``""``, ``line`` or ``paragraph``."""
+    """Some text to read in one go, and the kind of break after it: ``""``, ``line`` or ``paragraph``.
+
+    ``verse`` says that it is some of a poem, with :data:`VERSE_LINE_END` after the last word of each line."""
 
     text: str
     after: str = ""
+    verse: bool = False
 
 
 _QUOTES = "«»“”„\"‹›"
-_CLOSERS = r"[\s\u00a0\u202f]*[»”\"’)\]›]*"
+_CLOSERS = r"[\s\u00a0\u202f]*[»”\"’)\]›\u2060]*"
 _PARAGRAPH = re.compile(r"[^\S\n]*\n[^\S\n]*(?:\n\s*)+")
 # "Il part.Elle reste": a space is missing. A lower-case letter before and a capital with a small letter after
-# tell it from "ovos.Core" of a program only with two letters on the left, so a short left part stays.
+# tell it from "exemple.com", and a short left part stays as it is.
 _NO_SPACE = re.compile(r"(?<=[^\W\d_A-Z]{2})([.!?…])(?=[A-ZÀ-Ý][a-zà-ÿ]+(?:\s|[,;:.!?…]|$))")
 _DOTS = re.compile(r"\s*(?:\.\s?){2,}\.|(?<=\w)\.\.(?!\.)")
 # After one of these and a capital, an opening quote or a dash, a new sentence starts. A sentence splitter that wants
 # the mark next to its word misses the French "Il part ! Elle reste".
 _SENTENCE_END = re.compile(r"([!?…]" + _CLOSERS + r")[\s\u00a0\u202f]+(?=[«“\"—–-]?[\s\u00a0\u202f]*[A-ZÀ-ÝŒ])")
+_NO_WIDTH = re.compile("[\u200b\u2060\ufeff]")
 _LINE_MARK = re.compile(r"[.,;:!?…—–]" + _CLOSERS + r"$")
 _WRAPPED_AVERAGE = 28
 """The lines of wrapped prose have this many characters or more on average, and the items of a list have fewer."""
+_LAST_WORD = re.compile(r"[\w'’](?=[^\w'’]*$)")
+_LONGEST_VERSE = 75
 _QUOTE_AT_EDGE = re.compile(r"[«»“”„‹›][\s\u00a0\u202f]*|[\s\u00a0\u202f]+(?=[»”›])")
+
+
+VERSE_LINE_END = "\u2060"
+"""What follows the last word of a line of verse in :attr:`Passage.text`: a word joiner, which is silent. The corrections of espeak-ng in
+scriptconv-copyleft read it and say each mute e of the line."""
+
+
+def _is_verse(lines: Sequence[str], ends: Sequence[bool]) -> bool:
+    """Whether *lines* are some of a poem: short lines with a capital at the start and, for most, a mark at the end."""
+    return (len(lines) >= 3 and sum(ends) * 2 >= len(ends) and all(line[:1].isupper() for line in
+            (line.lstrip(_QUOTES + "—–- \u00a0\u202f") for line in lines))
+            and max(map(len, lines)) <= _LONGEST_VERSE)
 
 
 def _run_on(block: str) -> str:
@@ -130,6 +148,8 @@ def _run_on(block: str) -> str:
     long_enough = sum(map(len, lines[:-1])) / len(ends) >= _WRAPPED_AVERAGE
     if long_enough and sum(going_on) * 2 >= len(going_on):
         return " ".join(lines)
+    if _is_verse(lines, ends):
+        return "\n".join(_LAST_WORD.sub(r"\g<0>" + VERSE_LINE_END, line, count=1) for line in lines)
     if len(lines) < 3 or sum(ends) * 2 < len(ends):
         return block
     return "".join(line + ("\n" if end else " ") for line, end in zip(lines, ends)) + lines[-1]
@@ -140,7 +160,7 @@ def passages(text: str) -> Iterator[Passage]:
 
     Dots become one ellipsis, a missing space after a sentence comes back, and the quotation marks go: they
     are silent, and one that stands alone after "?" would be read as a sentence of its own."""
-    text = _DOTS.sub("…", text.strip())
+    text = _DOTS.sub("…", _NO_WIDTH.sub("", text).strip())
     text = _NO_SPACE.sub(r"\1 ", text)
     blocks: List[str] = []
     for block in _PARAGRAPH.split(text):
@@ -155,7 +175,7 @@ def passages(text: str) -> Iterator[Passage]:
                                    for p in parts) if any(c.isalnum() for c in part)]
         for index, part in enumerate(parts):
             last = index + 1 == len(parts)
-            yield Passage(part, "paragraph" if last and number + 1 < len(blocks) else "")
+            yield Passage(part, "paragraph" if last and number + 1 < len(blocks) else "", VERSE_LINE_END in part)
 
 
 _MARKS = re.compile(
@@ -167,7 +187,7 @@ _WRITTEN_AS = {"ellipsis": ";.,…", "question": "?", "exclamation": "!", "semic
 _KIND_OF = {"…": "ellipsis", "?": "question", "!": "exclamation", ";": "semicolon", ":": "colon", ",": "comma",
             ".": "stop", "(": "bracket", ")": "bracket", "—": "dash", "–": "dash", "¿": "", "¡": ""}
 MARK_SYMBOLS = frozenset(mark for mark, kind in _KIND_OF.items() if kind)
-_ENDS = ("stop", "question", "exclamation", "ellipsis")
+SENTENCE_ENDS = ("stop", "question", "exclamation", "ellipsis")
 
 
 def marks_of(text: str) -> List[str]:
@@ -175,7 +195,7 @@ def marks_of(text: str) -> List[str]:
     kinds = []
     for match in _MARKS.finditer(text):
         kind = match.lastgroup or ""
-        rest = text[match.end():].lstrip(" \u00a0\u202f" + _QUOTES + ")")
+        rest = text[match.end():].lstrip(" \u00a0\u202f" + _QUOTES + VERSE_LINE_END + ")")
         if kind in ("question", "exclamation") and rest[:1].islower():
             kind = "aside"
         kinds.append(kind)
@@ -213,7 +233,7 @@ def kinds_of(symbols: Sequence[str], text: Optional[str]) -> List[str]:
 
 def end_of(text: Optional[str], symbols: Sequence[str]) -> str:
     """The kind of the mark that ends *text*, or ``""`` when it ends in a word."""
-    tail = (text or "").rstrip(" \n\t\u00a0\u202f" + _QUOTES)
+    tail = (text or "").rstrip(" \n\t\u00a0\u202f" + _QUOTES + VERSE_LINE_END)
     if tail:
         if tail[-1].isalnum():
             return ""
@@ -247,7 +267,7 @@ def edges(audio: np.ndarray, rate: int) -> Tuple[int, int]:
 
 def _scaled(target_ms: float, spoken_s: float, kind: str) -> float:
     """*target_ms* for a phrase of *spoken_s* seconds: "Oui," takes a shorter stop than a long clause."""
-    low = 0.85 if kind in _ENDS else 0.65
+    low = 0.85 if kind in SENTENCE_ENDS else 0.65
     return target_ms * min(1.15, max(low, 0.6 + 0.22 * spoken_s))
 
 

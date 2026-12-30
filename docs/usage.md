@@ -306,6 +306,51 @@ line gets a comma when it ends in a digit or when the next line starts in lower 
 characters or more before a single line break can be wrapped prose, so it stays as it is. So does a
 script with no upper and lower case, such as Chinese. `phoonnx.voice.pause_at_line_breaks` is the function.
 
+## Pauses
+
+Most voices learned from single sentences. They stop for about as long at a full stop as at a comma,
+and no longer between two paragraphs. `SynthesisConfig.audio.pauses` gives each mark its own time:
+
+```python
+from phoonnx.config import AudioPost, SynthesisConfig
+
+config = SynthesisConfig(audio=AudioPost(pauses="auto"))
+```
+
+| Setting | What it does |
+| --- | --- |
+| `None`, `False`, `"off"` | the pauses that the voice makes, the default |
+| `"natural"` | the times of an answer |
+| `"story"` | the times of a tale read aloud, at 92 % of the pace, with a breath in the long pauses |
+| `"auto"`, `True` | `"story"` for a text of 90 words or more, and `"natural"` for the rest |
+| a mapping | a `style`, `"auto"` when it is left out, with other times: `{"style": "story", "comma": 300}` |
+
+| Mark, in milliseconds | `natural` | `story` |
+| --- | --- | --- |
+| `comma` | 180 | 260 |
+| `semicolon` | 320 | 480 |
+| `colon` | 300 | 450 |
+| `dash`: a dash with spaces around it | 260 | 380 |
+| `bracket` | 180 | 260 |
+| `stop` | 450 | 700 |
+| `question` | 480 | 750 |
+| `exclamation` | 450 | 700 |
+| `ellipsis` | 550 | 900 |
+| `aside`: a mark that the sentence runs past, as in `« Qui est là ? » demanda le loup.` | 160 | 240 |
+| `line`: a line that ends in no full stop, before a blank line | 300 | 450 |
+| `paragraph`: a blank line | 750 | 1200 |
+
+A mapping can also set `pace` (0.9 is slower than the voice) and `breath` (the level of a breath, 0
+for none). A short phrase takes a shorter pause: `Oui, merci.` does not stop as long as a clause of
+three seconds.
+
+The pause between two sentences works with every engine. A pause inside a sentence needs the duration
+of each phoneme, as [Phoneme Alignment](#phoneme-alignment) does: a VITS voice has it when the `onnx`
+package is installed. An engine with no durations keeps its own pauses there. `phoonnx.pauses.passages`
+reads the layout first: the line breaks of wrapped prose are spaces, the lines of a list are ends, and
+the lines of a poem stay lines. In a poem, a voice with
+[`correct_readings`](#correcting-what-espeak-misreads) says each mute e that the metre counts.
+
 ## Phonetic Spellings
 
 Phonetic spellings replace words in the text before phonemization. The
