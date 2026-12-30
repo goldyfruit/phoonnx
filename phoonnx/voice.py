@@ -50,7 +50,7 @@ from scriptconv.phonemizers.base import BasePhonemizer, PhonemizerIdentity
 from phoonnx.providers import ProviderSpec, make_session, resolve_providers, resolve_threads
 from phoonnx.reference_audio import load_reference_audio
 from phoonnx import audio_fx
-from phoonnx.pauses import MARK_SYMBOLS, Pauses, between, edges, end_of, kinds_of, marks_of, passages, pauses_for, widen
+from phoonnx.pauses import MARK_SYMBOLS, SENTENCE_ENDS, Pauses, between, edges, end_of, kinds_of, marks_of, passages, pauses_for, widen
 from phoonnx.ssml import parse_ssml, strip_ssml
 from scriptconv.phonemizers.base import PhonemizedChunks
 from phoonnx.errors import FrontendMismatchError, NonFiniteAudioError, VoiceLoadError
@@ -1298,6 +1298,7 @@ class TTSVoice:
                 join.at_least(getattr(pauses, kind, 0))
             text = text[lead.end():]
         for passage in passages(text):
+            kind = ""
             for utterance in self.prepare(passage.text, config):
                 chunk = self._render(utterance, config, True, sr_run, vc)
                 chunk = self._with_pauses(chunk, utterance, pauses, include_alignments)
@@ -1307,7 +1308,9 @@ class TTSVoice:
                 join.owed = between(audio, rate, kind, pauses) / rate if kind else 0.0
                 join.paid(edges(audio, rate)[1] / rate)
             if passage.after:
-                join.at_least(getattr(pauses, passage.after))
+                # A blank line after "langage :" sets the words apart, and the sentence goes on.
+                ended = kind in SENTENCE_ENDS
+                join.at_least(getattr(pauses, passage.after if ended else "line"))
 
     def _joined(self, chunk: AudioChunk, join: _Join, trailing: bool = False) -> AudioChunk:
         """*chunk* with the silence that *join* owes at its start, and a breath in it when the pauses have one.

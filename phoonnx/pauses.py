@@ -110,6 +110,7 @@ _DOTS = re.compile(r"\s*(?:\.\s?){2,}\.|(?<=\w)\.\.(?!\.)")
 # After one of these and a capital, an opening quote or a dash, a new sentence starts. A sentence splitter that wants
 # the mark next to its word misses the French "Il part ! Elle reste".
 _SENTENCE_END = re.compile(r"([!?…]" + _CLOSERS + r")[\s\u00a0\u202f]+(?=[«“\"—–-]?[\s\u00a0\u202f]*[A-ZÀ-ÝŒ])")
+_NO_WIDTH = re.compile("[\u200b\u2060\ufeff]")
 _LINE_MARK = re.compile(r"[.,;:!?…—–]" + _CLOSERS + r"$")
 _WRAPPED_AVERAGE = 28
 """The lines of wrapped prose have this many characters or more on average, and the items of a list have fewer."""
@@ -140,7 +141,7 @@ def passages(text: str) -> Iterator[Passage]:
 
     Dots become one ellipsis, a missing space after a sentence comes back, and the quotation marks go: they
     are silent, and one that stands alone after "?" would be read as a sentence of its own."""
-    text = _DOTS.sub("…", text.strip())
+    text = _DOTS.sub("…", _NO_WIDTH.sub("", text).strip())
     text = _NO_SPACE.sub(r"\1 ", text)
     blocks: List[str] = []
     for block in _PARAGRAPH.split(text):
@@ -167,7 +168,7 @@ _WRITTEN_AS = {"ellipsis": ";.,…", "question": "?", "exclamation": "!", "semic
 _KIND_OF = {"…": "ellipsis", "?": "question", "!": "exclamation", ";": "semicolon", ":": "colon", ",": "comma",
             ".": "stop", "(": "bracket", ")": "bracket", "—": "dash", "–": "dash", "¿": "", "¡": ""}
 MARK_SYMBOLS = frozenset(mark for mark, kind in _KIND_OF.items() if kind)
-_ENDS = ("stop", "question", "exclamation", "ellipsis")
+SENTENCE_ENDS = ("stop", "question", "exclamation", "ellipsis")
 
 
 def marks_of(text: str) -> List[str]:
@@ -247,7 +248,7 @@ def edges(audio: np.ndarray, rate: int) -> Tuple[int, int]:
 
 def _scaled(target_ms: float, spoken_s: float, kind: str) -> float:
     """*target_ms* for a phrase of *spoken_s* seconds: "Oui," takes a shorter stop than a long clause."""
-    low = 0.85 if kind in _ENDS else 0.65
+    low = 0.85 if kind in SENTENCE_ENDS else 0.65
     return target_ms * min(1.15, max(low, 0.6 + 0.22 * spoken_s))
 
 
