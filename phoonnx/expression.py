@@ -216,6 +216,7 @@ def language_of(lang: Optional[str]) -> Optional[_Language]:
 
 def _found(pattern: "re.Pattern[str]", clause: str, words: _Language) -> Optional["re.Match[str]"]:
     """The first match of *pattern* in *clause* that the words before it do not deny."""
+    clause = " ".join(clause.split())  # so that _DENIAL counts words, however wide the space between them is
     for match in pattern.finditer(clause):
         if not words.negated.search(clause, max(0, match.start() - _DENIAL), match.start()):
             return match
@@ -244,6 +245,12 @@ def _manner_of(clause: str, words: _Language, *, before: bool = False) -> str:
 
 def _asides(quote: str, words: _Language) -> Iterator[Tuple[int, int]]:
     """Where the narrator speaks inside *quote*: "« Viens, murmura-t-elle, approche-toi. »"."""
+    # Wide spaces are read as one, so that _DENIAL counts words. *places* gives each character its place in *quote*.
+    places = [at for at, char in enumerate(quote) if not (at and char.isspace() and quote[at - 1].isspace())]
+    if len(places) < len(quote):
+        for start, end in _asides("".join(quote[at] for at in places), words):
+            yield places[start], [*places, len(quote)][end]
+        return
     for verb in words.says.finditer(quote):
         near = max(0, verb.start() - _DENIAL)
         if not _LED_TO.search(quote, near, verb.start()):
@@ -374,7 +381,8 @@ def _performed(run: Sequence[Piece], lang: Optional[str], length_of: Callable[[s
             if a >= following:
                 break
             if a < end and b > start if a < b else a >= start:
-                own.append((max(a, start) - start, min(b, end) - start, what, name))
+                # The sound is made once, by the part where its letters start: the next parts only lose their letters.
+                own.append((max(a, start) - start, min(b, end) - start, what, None if what == "sound" and a < start else name))
         yield from _parts(piece, own)
 
 
@@ -386,12 +394,14 @@ def _cuts(text: str, words: _Language, length_of: Callable[[str], Optional[int]]
     sounds: List[Tuple[int, int, str]] = []
     for name, pattern in words.calls:
         if length_of(name):
+            free = []
             for match in pattern.finditer(text):
                 written = (match.start(), match.end(), name)
                 place = bisect.bisect_left(sounds, written)  # none of *sounds* overlap, so only two can meet this one
                 if not (place and sounds[place - 1][1] > written[0]) \
                         and not (place < len(sounds) and sounds[place][0] < written[1]):
-                    sounds.insert(place, written)
+                    free.append(written)
+            sounds = sorted(sounds + free)
     if any(length_of(name) for name, _ in words.sounds):
         for start, end in _narrated(text, quotes):
             sentence = text[start:end]
@@ -427,8 +437,9 @@ def _parts(piece: Piece, cuts: Sequence[Tuple[int, int, str, object]]) -> Iterat
         first = False
         yield replace(base, text=written, **changes)
 
-    def noise(sound: Tuple[str, int]) -> Iterator[Piece]:
-        yield from part("", sound=(sound[0], sound[1], 1.0))
+    def noise(sound: Optional[Tuple[str, int]]) -> Iterator[Piece]:
+        if sound:
+            yield from part("", sound=(sound[0], sound[1], 1.0))
 
     at = number = 0
     while number < len(cuts):
@@ -450,10 +461,11 @@ def _parts(piece: Piece, cuts: Sequence[Tuple[int, int, str, object]]) -> Iterat
         for a, b, _, sound in inside + [(end, end, "", None)]:
             yield from part(text[at:a], effects=manner.effects, pitch=manner.pitch, rate=piece.rate * manner.rate,
                             volume=piece.volume * manner.volume)
-            if sound:
-                yield from noise(sound)
+            yield from noise(sound)
             at = b
     yield from part(text[at:])
+    if first and (piece.pause_ms or piece.marks):
+        yield replace(piece, text="")  # all its letters wrote a sound that a part before it made
 
 
 def _narrated(text: str, quotes: Sequence[Tuple[int, int]]) -> Iterator[Tuple[int, int]]:

@@ -13,7 +13,7 @@ from phoonnx.config import AudioPost, SynthesisConfig, VoiceConfig
 from phoonnx.encoders import SymbolEncoder
 from phoonnx.engines.base import AdapterSynthesisResult
 from phoonnx.engines.vits import VitsAdapter
-from phoonnx.pauses import (STYLES, VERSE_LINE_END, Passage, Pauses, end_of, kinds_of, marks_of, passages, pauses_for,
+from phoonnx.pauses import (heard, STYLES, VERSE_LINE_END, Passage, Pauses, end_of, kinds_of, marks_of, passages, pauses_for,
                             widen)
 from phoonnx.voice import TTSVoice, Utterance, _changed, _without_end, pause_at_line_breaks
 
@@ -382,6 +382,34 @@ def test_the_alignments_show_the_mark_of_the_text():
         assert sum(alignment.num_samples for alignment in chunk.phoneme_alignments) == len(chunk.audio_float_array)
 
 
+def test_a_word_blank_after_the_mark_hides_no_mark():
+    """A tokenizer that ends the text with a word blank keeps it, after the one mark of the text."""
+    voice = _make()
+    voice.config = VoiceConfig.from_dict({
+        **CONFIG, "final_marks": {"!": ".!"}, "add_blank_word": True, "blank_at_end": True, "blank_word": "#",
+        "num_symbols": len(IDS) + 1, "phoneme_id_map": {**IDS, "#": [len(IDS)]}})
+    encoder = SymbolEncoder(None, voice.config.tokenizer, voice.config.final_marks)
+    voice.prepare = lambda text, config=None: iter([replace(encoder.encode_symbols(["a", ",", "a", "!"], None), text=text)])
+    chunk, = voice.synthesize("un, deux!", _config("off"), include_alignments=True)
+    assert [alignment.phoneme for alignment in chunk.phoneme_alignments] == ["a", ",", "a", "!", "#"]
+    assert sum(alignment.num_samples for alignment in chunk.phoneme_alignments) == len(chunk.audio_float_array)
+
+
+def test_a_mark_with_several_ids_is_one_mark():
+    """A vocabulary can spell a mark with more than one id: all of them are the one mark of the text."""
+    voice = _make()
+    more = len(IDS)
+    voice.config = VoiceConfig.from_dict({
+        **CONFIG, "final_marks": {"!": ".!"}, "num_symbols": more + 2,
+        "phoneme_id_map": {**IDS, ".": [more, more + 1]}})
+    encoder = SymbolEncoder(None, voice.config.tokenizer, voice.config.final_marks)
+    voice.prepare = lambda text, config=None: iter([replace(encoder.encode_symbols(["a", ",", "a", "!"], None), text=text)])
+    chunk, = voice.synthesize("un, deux!", _config("off"), include_alignments=True)
+    assert set(voice.config.tokenizer.tokenize(["."])) >= {more, more + 1}
+    assert [alignment.phoneme for alignment in chunk.phoneme_alignments] == ["a", ",", "a", "!"]
+    assert sum(alignment.num_samples for alignment in chunk.phoneme_alignments) == len(chunk.audio_float_array)
+
+
 def test_a_sentence_is_rendered_before_the_next_is_prepared(voice):
     """The first sound does not wait for the text of the second sentence."""
     done, read, render = [], voice.prepare, voice._render
@@ -465,3 +493,49 @@ def test_one_silence_between_two_marks_grows_once():
     one = [("comma", RATE, RATE + RATE // 10)]
     two = [("comma", RATE, RATE + RATE // 20), ("comma", RATE + RATE // 20, RATE + RATE // 10)]
     assert len(widen(audio, RATE, two, Pauses(comma=400))[0]) == len(widen(audio, RATE, one, Pauses(comma=400))[0])
+
+
+# -- a voice that gives no durations ------------------------------------------------------------------------------------
+
+
+def _speech(*parts):
+    """A tone for each number of seconds above zero, and a silence for each one below."""
+    return np.concatenate([_tone(int(part * RATE)) if part > 0 else np.zeros(int(-part * RATE), np.float32) for part in parts])
+
+
+def test_a_mark_takes_the_silence_near_it():
+    # "abcde, fghij; klmno." at five letters a second, with the closed lips of a "p" in the second part
+    audio = _speech(1.0, -0.12, 0.5, -0.05, 0.5, -0.2, 1.0, -0.3)
+    spans = heard(audio, RATE, "abcde, fghij; klmno.")
+    assert [(kind, round(start / RATE, 2), round((end - start) / RATE, 2)) for kind, start, end in spans] == [
+        ("comma", 1.0, 0.12), ("semicolon", 2.17, 0.2)]
+
+
+def test_a_mark_with_no_silence_near_it_is_left_out():
+    assert heard(_speech(4.0), RATE, "abcde, fghij.") == []
+    assert heard(_speech(0.4, -0.3, 5.0), RATE, "abcdefghijklmnopqrstuvwxyz, abc.") == []
+    assert heard(np.zeros(RATE, np.float32), RATE, "a, b.") == heard(np.zeros(0, np.float32), RATE, "a, b.") == []
+
+
+def test_marks_side_by_side_are_one():
+    spans = heard(_speech(1.0, -0.2, 1.0), RATE, "« abcde ! », fghij.")
+    assert [kind for kind, _, _ in spans] == ["exclamation"]
+
+
+def test_a_voice_with_no_durations_stops_at_its_marks():
+    voice = _make(durations=False)
+    text = "a a a a, a a a a; a a a a."
+    plain = _silences(voice.synthesize(text, _config(None)))
+    assert plain == [50, 50]
+    assert _silences(voice.synthesize(text, _config(FLAT))) == plain  # 0.05 s can be a consonant
+    voice.adapter.synthesize = lambda request, session: AdapterSynthesisResult(
+        audio=_speech(1.0, -0.1, 1.0, -0.1, 1.0), extras={"counts": None})
+    comma, semicolon = _silences(voice.synthesize(text, _config({**FLAT, "comma": 300, "semicolon": 500})))
+    assert 220 <= comma <= 345 and 370 <= semicolon <= 575
+
+
+def test_a_long_text_with_many_marks_takes_no_time():
+    start = time.perf_counter()
+    heard(_speech(*[0.1, -0.1] * 2000), RATE, "ab, " * 5000)
+    heard(_speech(*[0.1, -0.1] * 200), RATE, "ab, " * 400)
+    assert time.perf_counter() - start < 3

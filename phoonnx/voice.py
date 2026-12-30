@@ -50,7 +50,7 @@ from scriptconv.phonemizers.base import BasePhonemizer, PhonemizerIdentity
 from phoonnx.providers import ProviderSpec, make_session, resolve_providers, resolve_threads
 from phoonnx.reference_audio import load_reference_audio
 from phoonnx import audio_fx
-from phoonnx.pauses import MARK_SYMBOLS, SENTENCE_ENDS, VERSE_LINE_END, Pauses, between, edges, end_of, kinds_of, marks_of, passages, pauses_for, widen
+from phoonnx.pauses import MARK_SYMBOLS, SENTENCE_ENDS, VERSE_LINE_END, Pauses, between, edges, heard, end_of, kinds_of, marks_of, passages, pauses_for, widen
 from phoonnx.expression import dramatized
 from phoonnx.sounds import Sounds
 from phoonnx.ssml import Piece, parse_ssml, strip_ssml, within_budget
@@ -1361,7 +1361,7 @@ class TTSVoice:
     def sounds(self) -> Optional[Sounds]:
         """The laughs, sobs and other sounds of the voice, from the folder that its config names."""
         folder = getattr(self.config, "sounds", None)
-        return Sounds(folder) if folder else None
+        return Sounds(folder) if folder and isinstance(folder, str) else None
 
     def _sound_length(self, config: SynthesisConfig) -> Callable[[str], Optional[int]]:
         """The length in milliseconds of each sound that a call can play. A cloned or converted voice has none:
@@ -1449,13 +1449,16 @@ class TTSVoice:
     def _with_pauses(self, chunk: AudioChunk, utterance: Utterance, pauses: Pauses, keep: bool) -> AudioChunk:
         """*chunk* with the silence of *pauses* at each mark inside the sentence.
 
-        It needs the duration of each id, so a voice that gives none keeps its own pauses there. The durations and
-        the alignments leave the chunk unless *keep* is set."""
+        The duration of each id says where a mark is. For a voice that gives none, :func:`phoonnx.pauses.heard` finds
+        the silences that the marks left. The durations and the alignments leave the chunk unless *keep* is set."""
         samples = chunk.phoneme_id_samples
         dropped = {} if keep else {"phoneme_id_samples": None, "phoneme_alignments": None}
         tokenizer = self.config.tokenizer
         vocabulary = tokenizer.vocabulary if tokenizer is not None else None
         audio = np.asarray(chunk.audio_float_array, dtype=np.float32)
+        if samples is None and utterance.text and audio.ndim == 1:
+            paused, _ = widen(audio, chunk.sample_rate, heard(audio, chunk.sample_rate, utterance.text), pauses)
+            return replace(chunk, audio_float_array=paused, _audio_int16_array=None, _audio_int16_bytes=None, **dropped)
         if samples is None or vocabulary is None or len(samples) != len(chunk.phoneme_ids) or audio.ndim != 1:
             return replace(chunk, **dropped) if dropped else chunk
         silent = {tokenizer.blank_id, vocabulary.bos_id, vocabulary.eos_id}
@@ -1754,11 +1757,17 @@ class TTSVoice:
         given = final_marks_of(self.config).get(mark)
         if not given or not alignments or utterance.streams:  # a chunk with streams keeps its mark
             return alignments
-        written, samples = list(alignments), None
-        for symbol in reversed(given):
-            if written and written[-1].phoneme == symbol:
-                samples = (samples or 0) + written.pop().num_samples
-        return alignments if samples is None else [*written, PhonemeAlignment(mark, samples)]
+        # The symbol behind each id, counted from 1: a mark can have several ids, and an id that the tokenizer adds has 0.
+        tokenizer = self.config.tokenizer
+        symbols = [*utterance.symbols[:-1], *given]
+        ids, streams = tokenizer.tokenize_with_streams(symbols, {"symbol": range(1, len(symbols) + 1)})
+        silent = (tokenizer.blank_id, tokenizer.vocabulary.bos_id, tokenizer.vocabulary.eos_id)
+        behind = [symbol for i, symbol in zip(ids, streams["symbol"]) if i not in silent]
+        marks = [k for k, symbol in enumerate(behind) if symbol >= len(utterance.symbols)]
+        if len(behind) != len(alignments) or not marks:
+            return alignments
+        samples = sum(alignment.num_samples for alignment in alignments[marks[0]:marks[-1] + 1])
+        return [*alignments[:marks[0]], PhonemeAlignment(mark, samples), *alignments[marks[-1] + 1:]]
 
     def synthesize_wav(
             self,
